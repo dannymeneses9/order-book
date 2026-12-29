@@ -1,4 +1,4 @@
-TOP = tb_order_ram
+TOP = tb_order_store
 SRC = $(wildcard rtl/*.v) $(wildcard tb/*.v)
 
 sim:
