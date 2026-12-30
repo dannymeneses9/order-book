@@ -1,4 +1,4 @@
-TOP = tb_price_levels
+TOP = tb_price_to_level
 SRC = $(wildcard rtl/*.v) $(wildcard tb/*.v)
 
 sim:
