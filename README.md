@@ -10,7 +10,10 @@ Built and tested one piece at a time:
 | Parser blocks (reused) | `rtl/uart_rx.v`, `rtl/framer.v`, `rtl/field_extractor.v` | Complete |
 | Order memory | `rtl/order_ram.v` | Complete |
 | Order store | `rtl/order_store.v` | Complete in simulation |
-| Best prices | | Next |
+| Price to level converter | `rtl/price_to_level.v` | Complete in simulation |
+| Price levels | `rtl/price_levels.v` | Complete in simulation |
+| Priority encoders | `rtl/highest16.v`, `rtl/highest256.v` | Highest complete, lowest next |
+| Order book (connects the blocks) | | Planned |
 | Display blocks (reused) | `rtl/bin_to_bcd.v`, `rtl/seven_seg.v` | Complete |
 | Basys 3 top module | | Planned |
 
@@ -28,15 +31,23 @@ Only an add message carries a side and a price. The other three give an order nu
 ## How it fits together
 
 ```
-parser --message fields--> order_store --changes--> best prices --price--> display
-                              |    ^                 (next)
+parser --message fields--> order_store --changes--> price_to_level --level--> price_levels --lights--> priority encoder --best level--> display
+                              |    ^                                          (one per side)           (one per side)
                               v    |
                             order_ram
 ```
 
 - **`order_ram`** holds one order at each address.
-- **`order_store`** reads each message and adds, reduces or removes the order it refers to.
-- **Best prices** (next) will track the highest buy price and the lowest sell price.
+- **`order_store`** reads each message, adds, reduces or removes the order it refers to, and reports what changed.
+- **`price_to_level`** turns a price into a level number from 0 to 255.
+- **`price_levels`** keeps the total shares at each level and one "light" per level that is on while anyone is waiting there.
+- **Priority encoders** find the best price from the lights: the highest one that is on for buyers, and the lowest for sellers.
+
+Each block is tested on its own so far. Connecting them is the next step.
+
+### Why lights instead of a search
+
+The simplest way to find the best price is to check all 256 orders one per clock, which takes about 257 clocks after every message. Keeping one bit per price lets a priority encoder look at all 256 prices at once, with no clock-by-clock search, and the time doesn't grow with the number of orders.
 
 ## Order memory
 
@@ -86,6 +97,8 @@ CLEAR --all 256 addresses cleared--> IDLE --E, X or D--> WAIT --> UPDATE --> IDL
 - **WAIT:** gives the memory one clock to return the order.
 - **UPDATE:** subtracts the shares and writes the order back, or writes 0 if it is deleted or has no shares left. A message for an order that isn't in the book is ignored.
 
+Each change is also reported on the `upd_` outputs for one clock, as the number of shares added or removed. For anything but an add, the side and price come from the order in memory, because the message doesn't carry them.
+
 An add is in memory 2 clocks after `fields_valid`, and any other change after 4.
 
 If a message removes more shares than the order has, the order is emptied instead of the count wrapping around.
@@ -103,31 +116,118 @@ If a message removes more shares than the order has, the order is emptied instea
 | `price[31:0]` | input | Price in dollars x 10,000 |
 | `fields_valid` | input | One-cycle pulse when the fields above are a new message |
 | `ready` | output | High once the memory has been cleared |
+| `upd_valid` | output | One-cycle pulse when the book has changed |
+| `upd_add` | output | 1 if shares were added, 0 if they were removed |
+| `upd_buy` | output | 1 for the buy side, 0 for the sell side |
+| `upd_shares[31:0]` | output | Number of shares added or removed |
+| `upd_price[31:0]` | output | Price they were added or removed at |
 
 ### Tests
 
-The self-checking testbench (`tb/tb_order_store.v`) sends messages with a `send` task and checks the words in memory:
+The self-checking testbench (`tb/tb_order_store.v`) sends messages with a `send` task, then checks the word in memory, the reported change, and that it was reported exactly once:
 - The last address is cleared after reset
 - A buy and a sell order are stored with every field in place
 - An execute and a cancel that each take some of an order's shares, one on a buy and one on a sell
 - A cancel for more shares than are left, which empties the order
 - A delete
-- An execute for an order that was never added, which changes nothing
+- An execute for an order that was never added, which changes nothing and reports nothing
 
-The tests were confirmed to catch bugs by breaking the design (skipping the WAIT state, turning every partly filled order into a buy, only emptying an order when the shares match exactly) and checking for FAILED output.
+The tests were confirmed to catch bugs by breaking the design (skipping the WAIT state, turning every partly filled order into a buy, only emptying an order when the shares match exactly, reporting changes for orders that don't exist, reporting the shares in the message instead of the shares removed) and checking for FAILED output.
+
+## Price to level converter
+
+`price_to_level` gives each price a number: level 0 is $9.00 and each level is one cent, so $10.05 is level 105. It is combinational.
+
+The level is `(price - 90000) / 100`. Division is slow in hardware, so it multiplies by 5243 and shifts right by 19 instead. 5243 / 2^19 is very close to 1/100, and the result matches the division for every price in range.
+
+`in_range` is high from $9.00 up to, but not including, $11.56. Without it, an order at $50.00 would wrap around to level 4, which is $9.04.
+
+### Interface
+
+| Port | Direction | Description |
+|---|---|---|
+| `price[31:0]` | input | Price in dollars x 10,000 |
+| `level[7:0]` | output | Level number, valid when `in_range` is high |
+| `in_range` | output | High if the price has a level |
+
+### Tests
+
+The self-checking testbench (`tb/tb_price_to_level.v`) tries all 200,000 prices from $0 up to $20 and compares the result with a normal division.
+
+The tests were confirmed to catch bugs by breaking the design (5242 instead of 5243, a range one price too long) and checking for FAILED output.
+
+## Price levels
+
+`price_levels` keeps the total shares at each of the 256 levels for one side of the book. A level's light is on while its total isn't 0. Each update takes one clock.
+
+- **The totals are read without a clock of delay,** unlike `order_ram`, so an update needs no waiting state.
+- **Reset only turns off the lights.** When a light is off, the stored total is ignored and treated as 0, so the 256 totals never need clearing.
+
+### Interface
+
+| Port | Direction | Description |
+|---|---|---|
+| `clk` | input | System clock |
+| `rst` | input | Synchronous reset, active high |
+| `upd_valid` | input | One-cycle pulse for each update |
+| `upd_add` | input | 1 to add shares, 0 to remove them |
+| `upd_level[7:0]` | input | Level to update |
+| `upd_shares[31:0]` | input | Number of shares |
+| `lights[255:0]` | output | One bit per level, high while it has shares |
+
+### Tests
+
+The self-checking testbench (`tb/tb_price_levels.v`) checks the light and total after each update:
+- Two adds at one level, and one at another
+- A partial removal, where the light stays on
+- Removing the last shares, where the light goes off and the other level's stays on
+- A reset, then a new add at a level that had shares before it
+
+The tests were confirmed to catch bugs by breaking the design (a light that never turns off, adding when it should subtract, ignoring `upd_valid`) and checking for FAILED output.
+
+## Priority encoders
+
+`highest16` finds the highest of 16 lights that is on. `highest256` uses it twice to cover all 256, like finding the highest lit room in a building with 16 floors of 16 rooms:
+
+1. OR each group of 16 lights together to see which floors have any light on.
+2. The first `highest16` finds the highest lit floor.
+3. The second finds the highest lit room on that floor.
+4. The floor and room, side by side, are the 8-bit answer.
+
+Both are combinational.
+
+### Interface
+
+| Port | Direction | Description |
+|---|---|---|
+| `lights[15:0]` or `lights[255:0]` | input | One bit per level |
+| `found` | output | High if any light is on |
+| `index[3:0]` or `index[7:0]` | output | Highest light that is on, 0 if none |
+
+### Tests
+
+- `tb/tb_highest16.v` tries all 65,536 inputs. Shifting the lights right by `index` must leave exactly 1, which is only true for the highest light.
+- `tb/tb_highest256.v` tries every pair of lights and every single light (32,896 cases), and all lights off.
+
+The tests were confirmed to catch bugs by breaking the designs (skipping the last light, finding the lowest instead of the highest, `found` always on, swapping floor and room, always looking at floor 0) and checking for FAILED output.
 
 ## Limits
 
 - **One stock.** The stock name in the message is not checked.
 - **256 orders.** The address is the lowest 8 bits of the 64-bit order number, so two active orders that share those bits (44 and 300, for example) would overwrite each other.
+- **256 prices.** The levels cover $9.00 to $11.55 in one-cent steps. `in_range` marks anything outside that, so it can be ignored.
 
 ## Running it
 
 Requires [Icarus Verilog](https://steveicarus.github.io/iverilog/) and [GTKWave](https://gtkwave.sourceforge.net/).
 
 ```bash
-make sim                      # order store testbench (default), prints PASS or FAILED
+make sim                      # price to level testbench (default), prints PASS or FAILED
 make sim TOP=tb_order_ram     # order memory testbench
+make sim TOP=tb_order_store   # order store testbench
+make sim TOP=tb_price_levels  # price levels testbench
+make sim TOP=tb_highest16     # 16-bit priority encoder testbench
+make sim TOP=tb_highest256    # 256-bit priority encoder testbench
 make wave                     # open the waveforms in GTKWave
 make clean
 ```
@@ -147,3 +247,8 @@ Makefile
 - **The left side of `<=` is what changes.** I wrote `mem[addr] <= dout` for the read, which overwrote the memory with its own output.
 - **An execute message has no price.** My first UPDATE state saved the message's side and price, which are 0 for an execute. They have to come from the order in memory.
 - **Test both sides.** My first partial fill was on a buy order, so a design that turned every partly filled order into a buy still passed. A partial cancel on a sell order catches it.
+- **Report what changed, not what's left.** My order store first reported the shares left in the order. The price levels do their own subtracting, so they need the number removed.
+- **A one-clock pulse needs a way back to 0.** I set `upd_valid` to 1 and never cleared it, so the same change would have been counted again on every clock.
+- **A binary shift doesn't drop decimal digits.** I expected shifting right twice to divide by 100, but it divides by 4. Multiplying first, then shifting, gets the right answer.
+- **A test can pass for the wrong reason.** I tested removing shares by adding a negative number. The totals came out right, but the subtraction in the design was never used.
+- **Check the ends of a loop.** `a < 255` never turned on light 255, so a design that ignored the top light still passed.
