@@ -1,4 +1,4 @@
-TOP = tb_order_store
+TOP = tb_highest16
 SRC = $(wildcard rtl/*.v) $(wildcard tb/*.v)
 
 sim:
