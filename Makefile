@@ -1,4 +1,4 @@
-TOP = tb_highest256
+TOP = tb_price_levels
 SRC = $(wildcard rtl/*.v) $(wildcard tb/*.v)
 
 sim:
