@@ -1,4 +1,4 @@
-TOP = tb_highest16
+TOP = tb_highest256
 SRC = $(wildcard rtl/*.v) $(wildcard tb/*.v)
 
 sim:
